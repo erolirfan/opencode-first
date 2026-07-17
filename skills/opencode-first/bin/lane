@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# lane — a thin wrapper around `opencode run` for the opencode-first skill.
+#
+# It enforces four things the bare CLI doesn't, by contract:
+#
+#   1. STREAM SEPARATION
+#      - stdout  = the model's reply (text only). Pipe it anywhere.
+#      - stderr  = warnings, diagnostics, the OpenCode banner.
+#      On success the last byte of stdout is the model's reply, nothing else.
+#
+#   2. OUTPUT TO FILE (optional)
+#      --out FILE  writes the model's reply to FILE (and nothing else to it).
+#
+#   3. COMPLETION HOOK
+#      Emits one JSON "completion record" on stdout *after* the reply, on its
+#      own line, tagged `lane.done` (or `lane.error`). This is how the
+#      orchestrator learns a subagent finished — there is no native callback in
+#      `opencode run`, so we synthesize one from the JSON event stream.
+#
+#      For machine consumption run with --quiet: only the completion record is
+#      printed, on stdout, so a waiting orchestrator can parse a single line.
+#
+#   4. INPUT ENCAPSULATION
+#      The work-order is read from stdin (or --file). It NEVER goes through a
+#      shell positional argument, so backticks, $vars, quotes, newlines, emoji,
+#      `;`, `|`, `<`, heredoc tokens, etc. cannot break parsing. This is what
+#      avoids the "exceeds complexity limits" / argument-quoting failures.
+#
+# Usage:
+#   lane --title "<lane-name>" [--model provider/model] [--out FILE]
+#        [--continue|--session ID|--fork-from ID] [--attach FILE]...
+#        [--quiet] [-- <work-order>
+#   lane ... --session ID --quiet < follow-up.md
+#
+# Requires: opencode (on $PATH), jq, mktemp, printf.
+# Exits non-zero if the lane fails to run or errors out.
+
+set -euo pipefail
+
+# ─── defaults ────────────────────────────────────────────────────────────────
+# Single source of truth for the model. Override per-invocation with --model or
+# the environment. Confirm yours with: opencode models | grep glm
+: "${GLM_MODEL:=zai-coding-plan/glm-5.2}"
+
+MODEL="$GLM_MODEL"
+TITLE=""
+OUT=""
+QUIET=0
+ATTACH=()
+OC_ARGS=()        # extra args forwarded verbatim to `opencode run`
+WORKORDER=""      # set only if -- <text>  is used; else read stdin
+
+usage() {
+  cat >&2 <<'EOF'
+usage: lane [--model M] [--title T] [--out FILE] [--quiet]
+            [--continue | --session ID | --fork-from ID]
+            [--attach FILE]... [--oc-arg ARG]... [-- <work-order>]
+            [work-order on stdin]
+
+  --model M          provider/model (default: $GLM_MODEL or zai-coding-plan/glm-5.2)
+  --title T          human label for the lane
+  --out FILE         write the model reply to FILE (overwrites)
+  --quiet            stdout gets ONLY the completion record (no reply text)
+  --continue         continue the most recent lane
+  --session ID       continue a specific lane
+  --fork-from ID     branch off a lane instead of mutating it
+  --attach FILE      attach a file to the message (repeatable)
+  --oc-arg ARG       forward an extra arg to `opencode run` (repeatable, advanced)
+  -- <work-order>    inline work-order (alternatively: pipe it on stdin)
+EOF
+  exit "${1:-2}"
+}
+
+# ─── arg parsing ─────────────────────────────────────────────────────────────
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -m|--model)    MODEL="$2"; shift 2 ;;
+    -t|--title)    TITLE="$2"; shift 2 ;;
+    -o|--out)      OUT="$2"; shift 2 ;;
+    -q|--quiet)    QUIET=1; shift ;;
+    --continue|-c) OC_ARGS+=( --continue ); shift ;;
+    --session|-s)  OC_ARGS+=( --session "$2" ); shift 2 ;;
+    --fork-from)   OC_ARGS+=( --session "$2" --fork ); shift 2 ;;
+    --attach|-f)   ATTACH+=( --file "$2" ); shift 2 ;;
+    --oc-arg)      OC_ARGS+=( "$2" ); shift 2 ;;
+    --auto)        OC_ARGS+=( --auto ); shift ;;   # passthrough if explicitly set
+    -h|--help)     usage 0 ;;
+    --)            shift; WORKORDER="${WORKORDER:+$WORKORDER
+}$*"; break ;;
+    *) echo "lane: unknown option: $1" >&2; usage 2 ;;
+  esac
+done
+
+command -v opencode >/dev/null || { echo "lane: 'opencode' not found on PATH" >&2; exit 127; }
+command -v jq       >/dev/null || { echo "lane: 'jq' not found on PATH" >&2; exit 127; }
+
+# ─── resolve the work-order into a temp file ─────────────────────────────────
+# The message ALWAYS reaches opencode as a file (via stdin), never as a shell
+# positional argument. That is the entire point: no quoting, no escaping, no
+# "complexity limit" breakage on special characters.
+WORK="$(mktemp -t lane-work.XXXXXX)"
+trap 'rm -f "$WORK" "$REPLY_JSON" "$REPLY_TXT"' EXIT
+REPLY_JSON="$(mktemp -t lane-json.XXXXXX)"
+REPLY_TXT="$(mktemp -t lane-reply.XXXXXX)"
+
+if [[ -n "$WORKORDER" ]]; then
+  printf '%s' "$WORKORDER" > "$WORK"
+elif [[ ! -t 0 ]]; then
+  cat > "$WORK"
+else
+  echo "lane: no work-order. Pipe one on stdin or pass it after '--'." >&2
+  usage 2
+fi
+
+# ─── assemble args ───────────────────────────────────────────────────────────
+# --auto: approve OpenCode permissions for this lane. The calling session's
+#        permission.deny rules still apply, so explicit denies are honored.
+# --format json: stream structured events; we extract the reply + completion
+#        from the stream (this is how we build the "hook").
+ARGS=( run --auto -m "$MODEL" --format json )
+[[ -n "$TITLE" ]]      && ARGS+=( --title "$TITLE" )
+[[ ${#ATTACH[@]} -gt 0 ]] && ARGS+=( "${ATTACH[@]}" )
+ARGS+=( "${OC_ARGS[@]}" )
+
+# ─── run the lane ────────────────────────────────────────────────────────────
+# opencode run reads the message from stdin when no positional is given. We feed
+# the work-order file. The full JSON event stream is captured to REPLY_JSON so we
+# can extract the reply and the terminal event even if opencode writes banner
+# text to stderr concurrently. opencode keeps stdout (the JSON stream) clean of
+# the banner; we additionally guard against any stray non-JSON lines.
+EXIT=0
+opencode "${ARGS[@]}" < "$WORK" > "$REPLY_JSON" 2> >(cat >&2) || EXIT=$?
+
+# ─── extract: reply text + terminal event ────────────────────────────────────
+# Build the reply by concatenating every {"type":"text"} event's `.part.text`.
+# The terminal event is the last step_finish (success) or error (failure).
+mapfile -t LINES < <(grep -E '^\{' "$REPLY_JSON" || true)
+
+REPLY=""
+TERMINAL=""
+SESSION_ID=""
+TOKENS_TOTAL=""
+COST=""
+
+for ln in "${LINES[@]}"; do
+  [[ -z "$ln" ]] && continue
+  case "$(jq -r '.type // empty' <<<"$ln" 2>/dev/null || true)" in
+    text)
+      SESSION_ID="$(jq -r '.sessionID // .part.sessionID // ""' <<<"$ln")"
+      REPLY+="$(jq -r '.part.text // empty' <<<"$ln")"
+      ;;
+    step_finish)
+      TERMINAL="$ln"
+      ;;
+    error)
+      TERMINAL="$ln"
+      ;;
+  esac
+done
+
+# ─── completion record (the "hook") ──────────────────────────────────────────
+# One line, valid JSON, tagged so the orchestrator can tell done vs error.
+emit_record() {
+  local tag="$1" status="$2"
+  jq -nc \
+    --arg tag "$tag" \
+    --arg status "$status" \
+    --arg session "$SESSION_ID" \
+    --arg model "$MODEL" \
+    --arg title "$TITLE" \
+    --argjson exit "$EXIT" \
+    --arg tokens "${TOKENS_TOTAL:-null}" \
+    --arg cost "${COST:-null}" \
+    --arg out "${OUT:-}" \
+    '{
+       type: $tag,
+       status: $status,
+       session: $session,
+       model: $model,
+       title: $title,
+       exit: $exit,
+       tokens: ($tokens | tonumber? // null),
+       cost:   ($cost   | tonumber? // null),
+       out:    (if $out == "" then null else $out end)
+     }'
+}
+
+if [[ -n "$TERMINAL" ]]; then
+  case "$(jq -r '.type' <<<"$TERMINAL")" in
+    error)
+      SESSION_ID="$(jq -r '.sessionID // ""' <<<"$TERMINAL")"
+      ERR_MSG="$(jq -r '.error.message // .error.name // "unknown error"' <<<"$TERMINAL")"
+      echo "lane: model error — $ERR_MSG" >&2
+      emit_record "lane.error" "error"
+      exit 1
+      ;;
+    step_finish)
+      SESSION_ID="$(jq -r '.sessionID // .part.sessionID // ""' <<<"$TERMINAL")"
+      TOKENS_TOTAL="$(jq -r '.part.tokens.total // empty' <<<"$TERMINAL")"
+      COST="$(jq -r '.part.cost // empty' <<<"$TERMINAL")"
+      REASON="$(jq -r '.part.reason // "stop"' <<<"$TERMINAL")"
+      ;;
+  esac
+else
+  # No terminal event and non-zero exit → treat as a dispatch failure.
+  if [[ "$EXIT" -ne 0 ]]; then
+    echo "lane: opencode exited $EXIT with no completion event" >&2
+    emit_record "lane.error" "dispatch-error"
+    exit "$EXIT"
+  fi
+  echo "lane: no terminal event found in stream" >&2
+  emit_record "lane.error" "no-event"
+  exit 1
+fi
+
+# ─── deliver the reply ───────────────────────────────────────────────────────
+printf '%s' "$REPLY" > "$REPLY_TXT"
+
+if (( QUIET )); then
+  # Quiet mode: stdout gets ONLY the completion record. The reply lives in --out
+  # (if given) or is discarded. This is the mode an orchestrator waits on.
+  if [[ -n "$OUT" ]]; then cp "$REPLY_TXT" "$OUT"; fi
+  emit_record "lane.done" "ok"
+else
+  # Normal mode: the reply goes to stdout, then the completion record follows on
+  # its own line so a human or a `tail -n1` can still find it.
+  if [[ -n "$OUT" ]]; then
+    cp "$REPLY_TXT" "$OUT"
+    echo "lane: reply written to $OUT" >&2
+  fi
+  cat "$REPLY_TXT"
+  [[ -n "$REPLY" && "${REPLY: -1}" != $'\n' ]] && echo ""
+  emit_record "lane.done" "ok"
+fi
+
+exit 0
