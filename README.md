@@ -10,16 +10,16 @@ A port of [@boringmarketer](https://github.com/boringmarketer)'s [kimi-first](ht
 
 Division of labor. **Claude** is the orchestrator: it understands the request, decides the plan, writes a tight work-order, dispatches it as a "lane," then reviews the diff and verifies the result. **GLM-5.2** (under OpenCode) is the typist: it implements the work-order as written.
 
-This shines when the work is mostly *mechanical implementation* — boilerplate, stubbing modules, repetitive migrations, drafting a feature whose shape is already clear. Claude keeps the brain work; GLM-5.2 gets the keyboard. Because each work-order is its own OpenCode session, independent ones run in parallel.
+This shines when the work is mostly *mechanical implementation* — boilerplate, stubbing modules, repetitive migrations, drafting a feature whose shape is already clear. Claude keeps the brain work; GLM-5.2 gets the keyboard. Because each work-order is its own OpenCode session, independent ones can be fanned out across lanes (run sequentially — see below).
 
 ## Why a wrapper
 
-Raw `opencode run` works, but orchestrating it reliably needs four things it doesn't give you out of the box. The skill ships `skills/opencode-first/bin/lane` to provide them:
+Raw `opencode run` works, but orchestrating it reliably needs four things it doesn't give you out of the box. The first two are the real reasons the wrapper exists; the last two are convenience. The skill ships `skills/opencode-first/bin/lane` to provide them:
 
-1. **Clean streams** — model reply on **stdout**; banner, warnings, diagnostics on **stderr**.
-2. **File output** — `--out FILE` writes the reply to a file (and nothing else to it).
-3. **Completion hook** — every lane emits one JSON record (`lane.done` / `lane.error`) on stdout, so the orchestrator knows the instant a subagent finishes. (There's no native callback in `opencode run`; the wrapper builds one from the JSON event stream.)
-4. **Input encapsulation** — the work-order travels via **stdin**, never a shell argument, so backticks, `$vars`, quotes, `;|&`, heredoc tokens, emoji, and newlines can't break parsing. This is what avoids the *exceeds complexity limits* failures on messy input.
+1. **Clean streams** — model reply on **stdout**; banner, warnings, diagnostics on **stderr**. (Raw `opencode run` interleaves them.)
+2. **Input encapsulation** — the work-order travels via **stdin**, never a shell argument, so backticks, `$vars`, quotes, `;|&`, heredoc tokens, emoji, and newlines can't break parsing. This is what avoids the *exceeds complexity limits* failures on messy input.
+3. **File output** — `--out FILE` writes the reply to a file (and nothing else to it).
+4. **Completion record** — every lane emits one JSON record (`lane.done` / `lane.error`) on stdout carrying `session`, `exit`, `tokens`, and `cost`. In a sequential loop the loop itself drives sequencing; the record earns its keep as one-line structured metadata per lane.
 
 ## Prerequisites
 
@@ -71,19 +71,18 @@ $LANE --session "<lane-id>" --out revised.md < follow-up.md
 opencode session list
 ```
 
-Run independent lanes concurrently and wait on each lane's completion record — that's how Claude knows each subagent finished:
+Run independent lanes in sequence and wait on each lane's completion record — that's how Claude knows each subagent finished. (Run them **sequentially, not in parallel**: every lane writes to the same global SQLite DB at `~/.local/share/opencode/opencode.db`, and SQLite allows only one writer at a time — concurrent lanes fail with `database is locked`. A plain `for` loop, no `&`/`wait`.)
 
 ```bash
 mkdir -p .lanes
 for w in auth models tests; do
-  ( $LANE --quiet --title "feat-$w" --out ".lanes/$w.md" < "wo-$w.md" \
-      > ".lanes/$w.record" 2> ".lanes/$w.err" ) &
+  $LANE --quiet --title "feat-$w" --out ".lanes/$w.md" < "wo-$w.md" \
+      > ".lanes/$w.record" 2> ".lanes/$w.err"
 done
-wait
 for r in .lanes/*.record; do jq -r '"\(.title): \(.type) exit=\(.exit)"' "$r"; done
 ```
 
-See [`skills/opencode-first/SKILL.md`](skills/opencode-first/SKILL.md) for the full division of labor, stream/hook model, encapsulation notes, and rules.
+See [`skills/opencode-first/SKILL.md`](skills/opencode-first/SKILL.md) for the full division of labor, stream/record model, encapsulation notes, and rules.
 
 ## How it works
 
